@@ -28,28 +28,57 @@ export function claudeProjectsDir(): string {
   return path.join(os.homedir(), ".claude", "projects");
 }
 
-const CWD_REGEX = /"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"/;
+const CWD_REGEX = /"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"/g;
 
-async function readHead(file: string, bytes: number): Promise<string> {
+async function readChunk(
+  file: string,
+  bytes: number,
+  fromEnd = false,
+): Promise<string> {
   const fd = await fsp.open(file, "r");
   try {
+    const position = fromEnd ? Math.max(0, (await fd.stat()).size - bytes) : 0;
     const buffer = Buffer.alloc(bytes);
-    const { bytesRead } = await fd.read(buffer, 0, bytes, 0);
+    const { bytesRead } = await fd.read(buffer, 0, bytes, position);
     return buffer.subarray(0, bytesRead).toString("utf8");
   } finally {
     await fd.close();
   }
 }
 
-async function extractCwd(file: string): Promise<string | null> {
-  const head = await readHead(file, 64 * 1024);
-  const match = CWD_REGEX.exec(head);
-  if (!match) return null;
-  try {
-    return JSON.parse(`"${match[1]}"`) as string;
-  } catch {
-    return null;
+function readHead(file: string, bytes: number): Promise<string> {
+  return readChunk(file, bytes);
+}
+
+/** Claude Code names the storage folder by replacing every non-alphanumeric character of the path with "-". */
+function encodeProjectPath(p: string): string {
+  return p.replace(/[^a-zA-Z0-9]/g, "-");
+}
+
+function cwdValues(text: string): string[] {
+  const values: string[] = [];
+  for (const match of text.matchAll(CWD_REGEX)) {
+    try {
+      values.push(JSON.parse(`"${match[1]}"`) as string);
+    } catch {
+      // match cut by the chunk boundary
+    }
   }
+  return values;
+}
+
+/**
+ * Returns the cwd that matches the storage folder name, preferring the end of
+ * the session: a resumed session keeps the old path at the top of the file
+ * after the project folder is renamed. Falls back to the first cwd found.
+ */
+async function extractCwd(file: string, id: string): Promise<string | null> {
+  const tail = cwdValues(await readChunk(file, 64 * 1024, true)).reverse();
+  const head = cwdValues(await readHead(file, 64 * 1024));
+  const matching = [...tail, ...head].find(
+    (cwd) => encodeProjectPath(cwd) === id,
+  );
+  return matching ?? head[0] ?? tail[0] ?? null;
 }
 
 async function sessionFiles(
@@ -90,7 +119,7 @@ export async function loadProjects(): Promise<Project[]> {
 
       let cwd: string | null = null;
       for (const { file } of files.slice(0, 3)) {
-        cwd = await extractCwd(file);
+        cwd = await extractCwd(file, id);
         if (cwd) break;
       }
 
